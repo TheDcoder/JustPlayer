@@ -39,9 +39,36 @@ jobs:
           set -euo pipefail
 
           releases_file="$RUNNER_TEMP/upstream-releases.tsv"
+          ordered_file="$RUNNER_TEMP/ordered-releases-with-keys.tsv"
+          ordered_releases_file="$RUNNER_TEMP/ordered-releases.tsv"
           selected_file="$RUNNER_TEMP/selected-releases.tsv"
           requested_file="$RUNNER_TEMP/requested-tags.txt"
           : > "$releases_file"
+
+          version_key() {
+            local tag="$1"
+            if [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)(\.([0-9]+))?(-([0-9A-Za-z.-]+))?(\+[0-9A-Za-z.-]+)?$ ]]; then
+              local major="${BASH_REMATCH[1]}"
+              local minor="${BASH_REMATCH[2]}"
+              local patch="${BASH_REMATCH[4]:-0}"
+              local prerelease="${BASH_REMATCH[6]:-}"
+              if [[ "$major" =~ ^(0|[1-9][0-9]*)$ && "$minor" =~ ^(0|[1-9][0-9]*)$ && "$patch" =~ ^(0|[1-9][0-9]*)$ ]] && \
+                [[ ! "$prerelease" =~ (^\.|\.$|\.\.|(^|\.)0[0-9]+(\.|$)) ]]; then
+                local key="v${major}.${minor}.${patch}"
+                [[ -z "$prerelease" ]] || key+="~${prerelease}"
+                printf '%s\n' "$key"
+                return
+              fi
+            fi
+            printf '%s\n' "$tag"
+          }
+
+          is_newer_than_watermark() {
+            local candidate_key="$1"
+            [[ -n "$watermark_key" ]] || return 0
+            [[ "$candidate_key" != "$watermark_key" ]] || return 1
+            [[ "$(printf '%s\n%s\n' "$candidate_key" "$watermark_key" | LC_ALL=C sort -V | tail -n 1)" == "$candidate_key" ]]
+          }
 
           page=1
           while true; do
@@ -56,7 +83,26 @@ jobs:
             page=$((page + 1))
           done
 
-          sort -o "$releases_file" "$releases_file"
+          while IFS=$'\t' read -r published_at tag; do
+            printf '%s\t%s\t%s\n' "$(version_key "$tag")" "$published_at" "$tag"
+          done < "$releases_file" | LC_ALL=C sort -t $'\t' -k1,1V -k3,3V > "$ordered_file"
+          cut -f2,3 "$ordered_file" > "$ordered_releases_file"
+
+          watermark_row=$(
+            while IFS= read -r tag; do
+              printf '%s\t%s\n' "$(version_key "$tag")" "$tag"
+            done < <(git tag --list 'v0.*') |
+              LC_ALL=C sort -t $'\t' -k1,1V -k2,2V |
+              tail -n 1
+          )
+          watermark_key=''
+          watermark_tag=''
+          if [[ -n "$watermark_row" ]]; then
+            IFS=$'\t' read -r watermark_key watermark_tag <<< "$watermark_row"
+            echo "Latest mirrored release: $watermark_tag"
+          else
+            echo 'No mirrored release tag found; processing all published releases.'
+          fi
 
           if [[ -n "$TAGS" ]]; then
             IFS=',' read -ra requested_tags <<< "$TAGS"
@@ -73,6 +119,10 @@ jobs:
                 echo "No published upstream v0.* release found for tag: $tag" >&2
                 exit 1
               fi
+              if ! is_newer_than_watermark "$(version_key "$tag")"; then
+                echo "Requested tag $tag is not newer than latest mirrored release $watermark_tag." >&2
+                exit 1
+              fi
               printf '%s\n' "$tag" >> "$requested_file"
             done
             if [[ ! -s "$requested_file" ]]; then
@@ -81,13 +131,17 @@ jobs:
             fi
             sort -u -o "$requested_file" "$requested_file"
             awk -F '\t' 'NR == FNR { wanted[$0] = 1; next } $2 in wanted' \
-              "$requested_file" "$releases_file" > "$selected_file"
+              "$requested_file" "$ordered_releases_file" > "$selected_file"
           else
-            cp "$releases_file" "$selected_file"
+            while IFS=$'\t' read -r version published_at tag; do
+              if is_newer_than_watermark "$version"; then
+                printf '%s\t%s\n' "$published_at" "$tag"
+              fi
+            done < "$ordered_file" > "$selected_file"
           fi
 
           if [[ ! -s "$selected_file" ]]; then
-            echo 'No published upstream v0.* releases to process.'
+            echo 'No published upstream v0.* releases newer than the latest mirrored release.'
             exit 0
           fi
 
