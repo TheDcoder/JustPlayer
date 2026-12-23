@@ -22,6 +22,7 @@ import android.content.UriPermission;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.Icon;
 import android.hardware.display.DisplayManager;
@@ -34,7 +35,12 @@ import android.os.Bundle;
 import android.os.Parcelable;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
+import android.text.Layout;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.TextPaint;
 import android.text.TextUtils;
+import android.text.style.LineBackgroundSpan;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Rational;
@@ -53,6 +59,7 @@ import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -75,13 +82,15 @@ import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
+import androidx.media3.common.text.Cue;
+import androidx.media3.common.text.CueGroup;
+import androidx.media3.common.text.LanguageFeatureSpan;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.RenderersFactory;
 import androidx.media3.exoplayer.SeekParameters;
-import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.extractor.DefaultExtractorsFactory;
@@ -105,6 +114,7 @@ import com.google.android.material.snackbar.Snackbar;
 import java.io.File;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -172,6 +182,8 @@ public class PlayerActivity extends Activity {
     private boolean restorePlayStateAllowed;
     private boolean play;
     private float subtitlesScale;
+    private final Paint subtitleBackgroundPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private int subtitleEdgeType;
     private boolean isScrubbing;
     private boolean scrubbingNoticeable;
     private long scrubbingStart;
@@ -563,6 +575,64 @@ public class PlayerActivity extends Activity {
         } catch (NoSuchFieldException | IllegalAccessException e) {
             e.printStackTrace();
         }
+
+        try {
+            final Field windowField = PlayerControlView.class.getDeclaredField("settingsWindow");
+            final Field listenerField = PlayerControlView.class.getDeclaredField("componentListener");
+            windowField.setAccessible(true);
+            listenerField.setAccessible(true);
+            final View bottomBar = controlView.findViewById(R.id.exo_bottom_bar);
+            final int margin = getResources().getDimensionPixelSize(R.dimen.exo_settings_offset);
+            final PopupWindow settingsWindow = new PopupWindow(((PopupWindow) windowField.get(controlView)).getContentView(),
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true) {
+                @Override
+                public void showAsDropDown(View anchor, int xoff, int yoff) {
+                    limitHeight();
+                    super.showAsDropDown(bottomBar, bottomBar.getWidth() - getWidth() - margin, -bottomBar.getHeight() - getHeight() - margin / 2);
+                }
+
+                @Override
+                public void update(View anchor, int xoff, int yoff, int width, int height) {
+                    limitHeight();
+                    super.update(bottomBar, bottomBar.getWidth() - getWidth() - margin, -bottomBar.getHeight() - getHeight() - margin / 2, width, height);
+                }
+
+                private void limitHeight() {
+                    setHeight(Math.max(0, Math.min(getHeight(), bottomBar.getTop() - titleView.getBottom() - margin)));
+                }
+            };
+            settingsWindow.setOnDismissListener((PopupWindow.OnDismissListener) listenerField.get(controlView));
+            windowField.set(controlView, settingsWindow);
+        } catch (NoSuchFieldException | IllegalAccessException e) {
+            e.printStackTrace();
+        }
+
+        try {
+            final Field adapterField = PlayerControlView.class.getDeclaredField("playbackSpeedAdapter");
+            adapterField.setAccessible(true);
+            final Object adapter = adapterField.get(controlView);
+            final Field speedsField = adapter.getClass().getDeclaredField("playbackSpeeds");
+            final Field textsField = adapter.getClass().getDeclaredField("playbackSpeedTexts");
+            speedsField.setAccessible(true);
+            textsField.setAccessible(true);
+            if (Arrays.equals((float[]) speedsField.get(adapter), new float[] {0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f})) {
+                final String[] t = (String[]) textsField.get(adapter);
+                // Localized 1.25× with its digit 2 changed to 7, in the digits of any script
+                final String text = t[4].chars().map(c -> Character.digit(c, 10) == 2 ? c + 5 : c)
+                        .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append).toString();
+                speedsField.set(adapter, new float[] {0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f});
+                textsField.set(adapter, new String[] {t[0], t[1], t[2], t[3], t[4], t[5], text, t[6]});
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            e.printStackTrace();
+        }
+
+        final View minimalControls = controlView.findViewById(R.id.exo_minimal_controls);
+        controlView.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> v.post(() -> {
+            if (titleView.getVisibility() != View.GONE) {
+                titleView.setVisibility(minimalControls.getVisibility() == View.VISIBLE ? View.INVISIBLE : View.VISIBLE);
+            }
+        }));
 
         findViewById(R.id.delete).setOnClickListener(view -> askDeleteMedia());
 
@@ -1225,7 +1295,6 @@ public class PlayerActivity extends Activity {
         DefaultExtractorsFactory extractorsFactory = new DefaultExtractorsFactory()
                 .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS)
                 .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE);
-        MediaCodecUtil.setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
         @SuppressLint("WrongConstant") RenderersFactory renderersFactory = new DefaultRenderersFactory(this)
                 .setExtensionRendererMode(mPrefs.decoderPriority);
 
@@ -1259,7 +1328,7 @@ public class PlayerActivity extends Activity {
         }
 
         youTubeOverlay.player(player);
-        playerView.setPlayer(player);
+        playerView.setPlayer(new ForcedTracksPlayer(player));
 
         if (mediaSession != null) {
             mediaSession.release();
@@ -1428,6 +1497,21 @@ public class PlayerActivity extends Activity {
     }
 
     private class PlayerListener implements Player.Listener {
+        @Override
+        public void onCues(CueGroup cueGroup) {
+            final List<Cue> cues = new ArrayList<>();
+            for (final Cue cue : cueGroup.cues) {
+                if (cue.text == null) {
+                    cues.add(cue);
+                } else {
+                    final SpannableString text = new SpannableString(cue.text);
+                    text.setSpan(subtitleBackgroundSpan(cue.verticalType == Cue.TYPE_UNSET ? cue.textAlignment : null), 0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+                    cues.add(cue.buildUpon().setText(text).build());
+                }
+            }
+            playerView.getSubtitleView().setCues(cues);
+        }
+
         @Override
         public void onAudioSessionIdChanged(int audioSessionId) {
             try {
@@ -1958,11 +2042,13 @@ public class PlayerActivity extends Activity {
         if (subtitleView != null) {
             final CaptioningManager.CaptionStyle userStyle = captioningManager.getUserStyle();
             final CaptionStyleCompat userStyleCompat = CaptionStyleCompat.createFromCaptionStyle(userStyle);
+            subtitleBackgroundPaint.setColor(userStyle.hasBackgroundColor() ? userStyleCompat.backgroundColor : Color.TRANSPARENT);
+            subtitleEdgeType = userStyle.hasEdgeType() ? userStyleCompat.edgeType : CaptionStyleCompat.EDGE_TYPE_OUTLINE;
             final CaptionStyleCompat captionStyle = new CaptionStyleCompat(
                     userStyle.hasForegroundColor() ? userStyleCompat.foregroundColor : Color.WHITE,
-                    userStyle.hasBackgroundColor() ? userStyleCompat.backgroundColor : Color.TRANSPARENT,
+                    Color.TRANSPARENT,
                     userStyle.hasWindowColor() ? userStyleCompat.windowColor : Color.TRANSPARENT,
-                    userStyle.hasEdgeType() ? userStyleCompat.edgeType : CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                    subtitleEdgeType,
                     userStyle.hasEdgeColor() ? userStyleCompat.edgeColor : Color.BLACK,
                     Typeface.create(userStyleCompat.typeface != null ? userStyleCompat.typeface : Typeface.DEFAULT,
                             mPrefs.subtitleStyleBold ? Typeface.BOLD : Typeface.NORMAL));
@@ -1971,6 +2057,23 @@ public class PlayerActivity extends Activity {
             subtitleView.setBottomPaddingFraction(SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION * 2f / 3f);
         }
         setSubtitleTextSize();
+    }
+
+    private LineBackgroundSpan subtitleBackgroundSpan(final Layout.Alignment alignment) {
+        return (LineBackgroundSpan & LanguageFeatureSpan) (canvas, paint, left, right, top, baseline, bottom, text, start, end, lnum) -> {
+            while (end > start && Character.isWhitespace(text.charAt(end - 1))) {
+                end--;
+            }
+            if (end == start || subtitleBackgroundPaint.getAlpha() == 0 || (subtitleEdgeType == CaptionStyleCompat.EDGE_TYPE_OUTLINE ? paint.getStyle() != Paint.Style.FILL_AND_STROKE
+                    : subtitleEdgeType != CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW && Build.VERSION.SDK_INT >= 29 && paint.getShadowLayerDx() > 0)) {
+                return;
+            }
+            final float width = Layout.getDesiredWidth(text, start, end, (TextPaint) paint);
+            final float lineLeft = alignment == Layout.Alignment.ALIGN_NORMAL ? left
+                    : alignment == Layout.Alignment.ALIGN_OPPOSITE ? right - width : (left + right - width) / 2;
+            final float padding = (bottom - top) / 6f;
+            canvas.drawRoundRect(lineLeft - padding, top, lineLeft + width + padding, bottom, padding / 3, padding / 3, subtitleBackgroundPaint);
+        };
     }
 
     void searchSubtitles() {
